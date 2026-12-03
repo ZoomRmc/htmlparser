@@ -172,3 +172,13 @@ var
 
 for y in body.findAll("img"):
   echo y.attr("src"), "##", y.attr("alt")
+
+block newTagsParse:
+  let tree = parseHtml(
+    "<data value=\"42\">d</data><main>m</main>" &
+    "<picture><source><img></picture><search>s</search>" &
+    "<slot>t</slot><template>u</template>")
+  for name in ["data", "main", "picture", "search", "slot", "template"]:
+    doAssert tree.findAll(name).len == 1, name
+  doAssert tree.findAll("data")[0].attr("value") == "42"
+  doAssert tree.findAll("template")[0].innerText == "u"
