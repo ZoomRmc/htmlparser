@@ -50,6 +50,7 @@
 
 import std/[strutils, streams, parsexml, xmltree, unicode, strtabs]
 import ./htmlparser/entitylookup
+import ./htmlparser/inputprep
 export entityToRune, entityToUtf8
 
 when defined(nimPreviewSlimSystem):
@@ -540,7 +541,9 @@ proc parseHtml*(s: Stream, filename: string,
   ## Parses the XML from stream `s` and returns a `XmlNode`. Every
   ## occurred parsing error is added to the `errors` sequence.
   var x: XmlParser = default(XmlParser)
-  open(x, s, filename, {reportComments, reportWhitespace, allowUnquotedAttribs,
+  let prepared = newStringStream(prepareInput(s.readAll()))
+  close(s)
+  open(x, prepared, filename, {reportComments, reportWhitespace, allowUnquotedAttribs,
     allowEmptyAttribs})
   next(x)
   # skip the DOCTYPE:
