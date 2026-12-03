@@ -7,17 +7,17 @@ import std/[strutils, streams, unicode, xmltree, assertions]
 import ../../src/htmlparser
 import ../../src/htmlparser/entitydata {.all.}
 
-func reference(name: string): Rune =
+proc reference(name: string): tuple[first, second: uint32] =
   ## Independent oracle: `entityTable` is sorted by name.
   var lo = 0
   var hi = entityTable.high
   while lo <= hi:
     let mid = (lo + hi) div 2
     let c = cmp(entityTable[mid][0], name)
-    if c == 0: return Rune(entityTable[mid][1])
+    if c == 0: return (entityTable[mid][1], entityTable[mid][2])
     elif c < 0: lo = mid + 1
     else: hi = mid - 1
-  Rune(0)
+  (0'u32, 0'u32)
 
 func legacyNumeric(entity: string): Rune =
   ## The pre-rewrite numeric parser, kept as a behavioral oracle.
@@ -36,22 +36,41 @@ func legacyNumeric(entity: string): Rune =
     return Rune(value)
   Rune(0)
 
-func matches(input: string; value: uint32): bool =
-  ## Checks both overloads against a code point.
-  let rune = Rune(value)
+func matches(input: string; first, second: uint32): bool =
+  ## Checks both overloads against a code-point pair.
+  let rune = Rune(first)
+  let text = if first == 0: "" else:
+    toUTF8(rune) & (if second == 0: "" else: toUTF8(Rune(second)))
   entityToRune(input) == rune and
-    entityToRune(input.toOpenArray(0, input.high)) == rune
-
-func matchesUtf8(input: string; value: uint32): bool =
-  let text = if value == 0: "" else: toUTF8(Rune(value))
-  entityToUtf8(input) == text and
+    entityToRune(input.toOpenArray(0, input.high)) == rune and
+    entityToUtf8(input) == text and
     entityToUtf8(input.toOpenArray(0, input.high)) == text
 
 block named:
-  for (name, value) in entityTable:
-    doAssert matches(name, value), name
-    doAssert matchesUtf8(name, value), name
-    doAssert entityToRune(name) == reference(name), name
+  for (name, first, second) in entityTable:
+    doAssert matches(name, first, second), name
+    doAssert reference(name) == (first, second), name
+
+block specValues:
+  ## Values that differ from the old HTML4-era table.
+  doAssert matches("OverBar", 0x203E, 0), "OverBar"
+  doAssert matches("UnderBar", 0x005F, 0), "UnderBar"
+  doAssert matches("angst", 0x00C5, 0), "angst"
+  doAssert matches("epsi", 0x03B5, 0), "epsi"
+  doAssert matches("epsiv", 0x03F5, 0), "epsiv"
+  doAssert matches("ohm", 0x03A9, 0), "ohm"
+  doAssert matches("phiv", 0x03D5, 0), "phiv"
+  doAssert matches("varphi", 0x03D5, 0), "varphi"
+  doAssert matches("varepsilon", 0x03F5, 0), "varepsilon"
+
+  ## Two-code-point values and the two newly added single-code-point names.
+  doAssert matches("NotEqualTilde", 0x2242, 0x0338), "NotEqualTilde"
+  doAssert matches("race", 0x223D, 0x0331), "race"
+  doAssert matches("ThickSpace", 0x205F, 0x200A), "ThickSpace"
+  doAssert matches("bsolhsub", 0x27C8, 0), "bsolhsub"
+  doAssert matches("suphsol", 0x27C9, 0), "suphsol"
+  doAssert entityToUtf8("NotEqualTilde") == "\u2242\u0338"
+  doAssert entityToUtf8("race") == "\u223D\u0331"
 
 const numeric = [
   ("#65", 65'u32), ("#065", 65'u32),
@@ -66,8 +85,7 @@ const numeric = [
   ("#x+41", 0'u32), ("#x41G", 0'u32)]
 
 for (input, value) in numeric:
-  doAssert matches(input, value), input
-  doAssert matchesUtf8(input, value), input
+  doAssert matches(input, value, 0), input
   doAssert entityToRune(input) == legacyNumeric(input), input
 
 block legacyNumeric:
@@ -76,7 +94,7 @@ block legacyNumeric:
     for form in ["#" & $i, "#" & align($i, 6, '0'),
                  "#x" & toHex(i, 1), "#X" & toHex(i, 1).toUpperAscii]:
       let expected = legacyNumeric(form)
-      doAssert matches(form, uint32(expected.ord)), form
+      doAssert matches(form, uint32(expected.ord), 0), form
       doAssert entityToRune(form) == expected, form
   for form in ["#2147483648", "#999999999999999999999",
                "#xFFFFFFFF", "#xFFFFFFFFFFFFFFFF",
@@ -85,8 +103,9 @@ block legacyNumeric:
     doAssert entityToRune(form) == legacyNumeric(form), form
 
 block parser:
-  let tree = parseHtml(newStringStream("<p>&amp;&#65;&#x42;&Uuml;</p>"))
-  doAssert tree.innerText == "&ABÜ"
+  let tree = parseHtml(newStringStream(
+    "<p>&amp;&#65;&#x42;&Uuml;&NotEqualTilde;</p>"))
+  doAssert tree.innerText == "&ABÜ\u2242\u0338"
 
 block unknown:
   for s in ["", "a", "ampx", "AMP;", "notanentity", "Uum", "\0", "ä"]:
@@ -105,5 +124,6 @@ static:
   doAssert entityToRune("amp") == Rune(38)
   doAssert entityToRune("#65") == Rune(65)
   doAssert entityToUtf8("amp") == "&"
+  doAssert entityToUtf8("NotEqualTilde") == "\u2242\u0338"
 
 echo "ok"

@@ -5,21 +5,23 @@
 ## returns the UTF-8 text, or `""` when it is unknown. Names are
 ## case-sensitive and do not include the leading `&` or the trailing `;`.
 ##
-## Both procs accept a `string` and an `openArray[char]` view. View
-## overload avoids copying when the caller already has a slice.
+## The table contains the complete WHATWG set: 2,125 names, 93 of them
+## two code points. `entityToRune` is lossy for those 93 names and returns
+## only the first code point; `entityToUtf8` emits both. See
+## `tools/gen_entitydata.nims` for the data source and generation modes.
 ##
-## The checked-in table reproduces the values shipped before the generated
-## lookup. See `tools/gen_entitydata.nims` for the data source and for the
-## differences from the current spec.
+## Both procs accept a `string` and an `openArray[char]` view. The view
+## overload avoids copying when the caller already has a slice.
 ##
 ## Data and lookup
 ## ===============
 ##
 ## `buildEntityTables` turns the checked-in table into immutable tables
 ## at compile time: a 4,096-slot open-addressed table, a concatenated name
-## pool, the distinct code-point values, and a 256-entry associated-values
-## table. The lookup uses a gperf-style hash over the length and the first,
-## second and last byte, with linear probing and a full name comparison.
+## pool, distinct one- or two-code-point values packed into `uint64`, and a
+## 256-entry associated-values table. The lookup uses a gperf-style hash
+## over the length and the first, second and last byte, with linear probing
+## and a full name comparison.
 ##
 ## Numeric forms
 ## =============
@@ -43,7 +45,7 @@ when defined(nimPreviewSlimSystem):
 
 const
   EntitySlotCount = 4096
-    ## Power of two; keeps the load factor at 0.50.
+    ## Power of two; 2,125 names give a load factor of about 0.519.
   EntitySlotMask = EntitySlotCount - 1
   EntityEmptySlot = 0xFFFF_FFFF'u32
     ## No entry uses all bits set.
@@ -52,7 +54,7 @@ const
   EntityLengthBits = 5
     ## The longest name is 31 bytes.
   EntityValueBits = 12
-    ## There are 1,448 distinct code points.
+    ## Distinct packed code-point values stay below 4,096.
   EntityMaxCodePoint = 0x10FFFF
   EntityAssoSeed = 0x75BC_D15'u32
     ## Fixed so generated tables stay reproducible.
@@ -62,8 +64,7 @@ const
     ## Mixes the length into the tabulation hash.
 
 static:
-  # Keep probe chains short. 0.6 leaves headroom for the complete
-  # two-code-point set.
+  # Keep probe chains short; the complete set is below 0.6.
   doAssert entityTable.len <= EntitySlotCount * 3 div 5,
     "entity table load exceeds 0.6; increase EntitySlotCount"
 
@@ -75,8 +76,10 @@ func nameHash(entity: openArray[char]; asso: openArray[uint32]): uint32 =
   result += asso[int(uint8(entity[1]))]
   result += asso[int(uint8(entity[entity.high]))]
 
-macro buildEntityTables(data: static[openArray[(string, uint32)]]): untyped =
+macro buildEntityTables(data: static[openArray[(string, uint32, uint32)]]): untyped =
   ## Builds `(pool, slots, values, asso)` from `data`.
+  ## Each row is `(name, firstCodepoint, secondCodepoint)`; the second is 0
+  ## for single-code-point names. Values are packed as `first or second shl 32`.
   var asso = newSeq[uint32](256)
   var state = EntityAssoSeed
   for i in 0 ..< asso.len:
@@ -89,10 +92,10 @@ macro buildEntityTables(data: static[openArray[(string, uint32)]]): untyped =
 
   var
     pool: string
-    values: seq[uint32]
-    valueIds = initTable[uint32, int]()
+    values: seq[uint64]
+    valueIds = initTable[uint64, int]()
 
-  for (name, value) in data:
+  for (name, first, second) in data:
     let
       offset = pool.len
       length = name.len
@@ -100,6 +103,7 @@ macro buildEntityTables(data: static[openArray[(string, uint32)]]): untyped =
     doAssert offset < (1 shl EntityOffsetBits), "entity pool overflow"
     doAssert length <= (1 shl EntityLengthBits) - 1, "entity name too long"
 
+    let value = uint64(first) or (uint64(second) shl 32)
     var valueId: int
     if value in valueIds:
       valueId = valueIds[value]
@@ -164,6 +168,23 @@ func poolEquals(entity: openArray[char]; offset, length: int): bool =
       if entity[i] != EntityPool[offset + i]: return false
     result = true
 
+func lookupValue(entity: openArray[char]): uint64 =
+  ## Returns packed `first or second shl 32` for a named entity, or 0.
+  ## Requires `entity.len >= 2`.
+  var slot = int(nameHash(entity, EntityAsso) and uint32(EntitySlotMask))
+  while true:
+    let packed = EntitySlots[slot]
+    if packed == EntityEmptySlot: return 0
+    let
+      offset = int(packed and ((1'u32 shl EntityOffsetBits) - 1))
+      length = int((packed shr EntityOffsetBits) and
+                   ((1'u32 shl EntityLengthBits) - 1))
+      valueId = int((packed shr (EntityOffsetBits + EntityLengthBits)) and
+                    ((1'u32 shl EntityValueBits) - 1))
+    if length == entity.len and poolEquals(entity, offset, length):
+      return EntityValues[valueId]
+    slot = (slot + 1) and EntitySlotMask
+
 func numericToRune(entity: openArray[char]): Rune =
   ## Decodes `#decimal` and `#xhex` with the historical grammar.
   ## `entity.len >= 2` and `entity[0] == '#'` are guaranteed by the caller.
@@ -207,36 +228,25 @@ func numericToRune(entity: openArray[char]): Rune =
 func entityToRune*(entity: openArray[char]): Rune {.raises: [].} =
   ## Converts an entity body to a `Rune`. Returns `Rune(0)` when unknown.
   ##
-  ## See the `string` overload for the accepted forms.
+  ## For a two-code-point named entity this returns the first code point;
+  ## use `entityToUtf8` when both are needed.
   runnableExamples:
     import std/unicode
     let buffer = "&amp;"
     doAssert entityToRune(buffer.toOpenArray(1, 3)) == Rune('&')
 
   if entity.len < 2: return Rune(0)
-  if entity[0] == '#':
-    return numericToRune(entity)
-
-  var slot = int(nameHash(entity, EntityAsso) and uint32(EntitySlotMask))
-  while true:
-    let packed = EntitySlots[slot]
-    if packed == EntityEmptySlot:
-      return Rune(0)
-    let
-      offset = int(packed and ((1'u32 shl EntityOffsetBits) - 1))
-      length = int((packed shr EntityOffsetBits) and
-                   ((1'u32 shl EntityLengthBits) - 1))
-      valueId = int((packed shr (EntityOffsetBits + EntityLengthBits)) and
-                    ((1'u32 shl EntityValueBits) - 1))
-    if length == entity.len and poolEquals(entity, offset, length):
-      return Rune(EntityValues[valueId])
-    slot = (slot + 1) and EntitySlotMask
+  if entity[0] == '#': return numericToRune(entity)
+  let value = lookupValue(entity)
+  if value == 0: Rune(0)
+  else: Rune(uint32(value and 0xFFFF_FFFF'u64))
 
 func entityToRune*(entity: string): Rune {.raises: [].} =
   ## Converts an entity body to a `Rune`. Returns `Rune(0)` when unknown.
   ##
   ## `entity` does not include the leading `&` or the trailing `;`. Numeric
-  ## forms (`"#65"`, `"#x41"`) are supported.
+  ## forms (`"#65"`, `"#x41"`) are supported. Two-code-point names return
+  ## only the first code point; see `entityToUtf8`.
   runnableExamples:
     import std/unicode
     doAssert entityToRune("") == Rune(0)
@@ -251,18 +261,30 @@ func entityToRune*(entity: string): Rune {.raises: [].} =
 
 func entityToUtf8*(entity: openArray[char]): string {.raises: [].} =
   ## Converts an entity body to UTF-8. Returns `""` when unknown.
+  ##
+  ## Both code points of a two-code-point named entity are emitted.
   runnableExamples:
     let buffer = "&gt;"
     doAssert entityToUtf8(buffer.toOpenArray(1, 2)) == ">"
 
-  let rune = entityToRune(entity)
-  if rune.ord <= 0: "" else: toUTF8(rune)
+  if entity.len < 2: return ""
+  if entity[0] == '#':
+    let rune = numericToRune(entity)
+    return if rune.ord <= 0: "" else: toUTF8(rune)
+  let value = lookupValue(entity)
+  if value == 0: return ""
+  let
+    first = uint32(value and 0xFFFF_FFFF'u64)
+    second = uint32(value shr 32)
+  result = toUTF8(Rune(first))
+  if second != 0: result.add toUTF8(Rune(second))
 
 func entityToUtf8*(entity: string): string {.raises: [].} =
   ## Converts an entity body to UTF-8. Returns `""` when unknown.
   ##
   ## `entity` does not include the leading `&` or the trailing `;`. Numeric
-  ## forms (`"#65"`, `"#x41"`) are supported.
+  ## forms (`"#65"`, `"#x41"`) are supported. Two-code-point names emit
+  ## both code points.
   runnableExamples:
     const sigma = "Σ"
     doAssert entityToUtf8("") == ""
