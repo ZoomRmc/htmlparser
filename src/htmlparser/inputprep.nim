@@ -36,6 +36,7 @@ func rawKind(tag: string): PrepState =
 
 func endsRawTag(s: string; i: int; tag: string): bool =
   ## True when `s[i..]` starts with an appropriate end tag for `tag`.
+  if s[i] != '<': return false
   if i + 1 >= s.len or s[i + 1] != '/': return false
   var j = i + 2
   if j + tag.len >= s.len: return false
@@ -205,6 +206,10 @@ proc prepareInput*(html: string): string =
       elif html[i] == '<':
         result.add "&lt;"
         inc i
+      elif state == enumRcdata and html[i] == '&':
+        let (text, consumed) = normalizeRef(html, i, false)
+        result.add text
+        inc i, consumed
       elif state == enumRawText and html[i] == '&':
         result.add "&amp;"
         inc i

@@ -62,3 +62,13 @@ block plaintext:
     "<div><plaintext><b>x</b>&amp;"))
   doAssert tree.findAll("b").len == 0
   doAssert tree.findAll("plaintext")[0].innerText == "<b>x</b>&amp;"
+
+block rcdataUnknownReference:
+  let tree = parseHtml(newStringStream(
+    "<div><title>&bogus; ok</title></div>"))
+  doAssert tree.findAll("title")[0].innerText == "&bogus; ok"
+
+block scriptSlashText:
+  let tree = parseHtml(newStringStream(
+    "<div><script>a/script>b</script></div>"))
+  doAssert tree.findAll("script")[0].innerText == "a/script>b"
