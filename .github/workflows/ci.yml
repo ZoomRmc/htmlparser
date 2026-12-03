@@ -109,6 +109,12 @@ jobs:
         shell: bash
         run: nim e tests/test_nimscript.nims
 
+      - name: Check generated entity data
+        shell: bash
+        run: |
+          curl -fsSL https://html.spec.whatwg.org/entities.json -o "$RUNNER_TEMP/entities.json"
+          nim e tools/gen_entitydata.nims --input="$RUNNER_TEMP/entities.json" --check
+
       - name: Build docs
         if: github.ref == 'refs/heads/master'
         run: nimble docs
